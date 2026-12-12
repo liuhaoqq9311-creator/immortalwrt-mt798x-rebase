@@ -1,0 +1,29 @@
+Subject: [PATCH] net: phy: mxl-gpy: preserve link loss on fixed-host GPY211
+
+When polling, genphy_update_link() reports latched drops and suppresses
+link-up during negotiation. Retain that result until the next poll even
+if the instantaneous vendor status already shows carrier again.
+
+--- a/drivers/net/phy/mxl-gpy.c
++++ b/drivers/net/phy/mxl-gpy.c
+@@ -701,6 +701,7 @@
+ 
+ static int gpy_read_status(struct phy_device *phydev)
+ {
++	struct gpy_priv *priv = phydev->priv;
+ 	int ret;
+ 
+ 	ret = genphy_update_link(phydev);
+@@ -711,6 +712,12 @@
+ 	phydev->duplex = DUPLEX_UNKNOWN;
+ 	phydev->pause = 0;
+ 	phydev->asym_pause = 0;
++
++	/* A live MIISTAT sample must not hide a latched link drop or an
++	 * incomplete copper negotiation from the fixed-host state machine.
++	 */
++	if (priv->fixed_2500basex && !phydev->link)
++		return 0;
+ 
+ 	if (phydev->autoneg == AUTONEG_ENABLE && phydev->autoneg_complete) {
+ 		ret = genphy_c45_read_lpa(phydev);

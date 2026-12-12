@@ -1,0 +1,21 @@
+#!/bin/sh
+
+. /lib/functions.sh
+
+case "$(board_name)" in
+	HCMT7981-NAND|nradio,c8-660-no2|nradio,wt9103) ;;
+	*) exit 0 ;;
+esac
+
+# A retained system config skips the board's LED defaults.
+uci -q get system.led_wan4 >/dev/null && exit 0
+uci -q show system | grep -Fq ".sysfs='mdio-bus:05::wan'" && exit 0
+
+uci -q batch <<'EOF'
+	set system.led_wan4=led
+	set system.led_wan4.name='WAN4'
+	set system.led_wan4.sysfs='mdio-bus:05::wan'
+	set system.led_wan4.trigger='netdev'
+	set system.led_wan4.dev='wan4'
+	set system.led_wan4.mode='link_10 link_100 link_1000 link_2500 tx rx'
+EOF

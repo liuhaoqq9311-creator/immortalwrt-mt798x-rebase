@@ -1,0 +1,122 @@
+Subject: [PATCH] net: phy: mxl-gpy: support a fixed 2500BASE-X host on GPY211
+
+Use GPY211 rate adaptation on boards that keep their host SerDes at
+2.5 Gbit/s. Advertise only that interface to phylink and report PAUSE
+rate matching for slower copper links. Keep the normal interface
+switching on PHYs without maxlinear,sgmii-fixed-2g5.
+
+--- a/drivers/net/phy/mxl-gpy.c
++++ b/drivers/net/phy/mxl-gpy.c
+@@ -101,6 +101,7 @@
+ #define VSPEC1_SGMII_CTRL	0x08
+ #define VSPEC1_SGMII_CTRL_ANEN	BIT(12)		/* Aneg enable */
+ #define VSPEC1_SGMII_CTRL_ANRS	BIT(9)		/* Restart Aneg */
++#define VSPEC1_SGMII_CTRL_FIXED2G5 BIT(5)
+ #define VSPEC1_SGMII_ANEN_ANRS	(VSPEC1_SGMII_CTRL_ANEN | \
+ 				 VSPEC1_SGMII_CTRL_ANRS)
+ 
+@@ -132,6 +133,7 @@
+ 
+ 	u8 fw_major;
+ 	u8 fw_minor;
++	bool fixed_2500basex;
+ 	u32 wolopts;
+ 
+ 	/* It takes 3 seconds to fully switch out of loopback mode before
+@@ -348,6 +350,45 @@
+ 	return gpy_config_init(phydev);
+ }
+ 
++static int gpy211_config_init(struct phy_device *phydev)
++{
++	struct gpy_priv *priv = phydev->priv;
++	int ret;
++
++	if (!device_property_read_bool(&phydev->mdio.dev,
++				       "maxlinear,sgmii-fixed-2g5"))
++		return gpy21x_config_init(phydev);
++
++	if (phydev->interface != PHY_INTERFACE_MODE_2500BASEX)
++		return -EINVAL;
++
++	/* Keep the host clock at 3.125 Gbaud across copper link changes.
++	 * Leave the board's lane polarity and reserved bits untouched.
++	 */
++	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND1, VSPEC1_SGMII_CTRL,
++			     VSPEC1_SGMII_CTRL_ANEN | VSPEC1_SGMII_CTRL_FIXED2G5,
++			     VSPEC1_SGMII_CTRL_FIXED2G5);
++	if (ret < 0)
++		return ret;
++
++	priv->fixed_2500basex = true;
++	__set_bit(PHY_INTERFACE_MODE_2500BASEX, phydev->possible_interfaces);
++
++	return 0;
++}
++
++static int gpy211_get_rate_matching(struct phy_device *phydev,
++				    phy_interface_t iface)
++{
++	struct gpy_priv *priv = phydev->priv;
++
++	if (priv->fixed_2500basex && (iface == PHY_INTERFACE_MODE_2500BASEX ||
++				      iface == PHY_INTERFACE_MODE_NA))
++		return RATE_MATCH_PAUSE;
++
++	return RATE_MATCH_NONE;
++}
++
+ static int gpy_probe(struct phy_device *phydev)
+ {
+ 	struct device *dev = &phydev->mdio.dev;
+@@ -593,12 +634,22 @@
+ 
+ static int gpy_update_interface(struct phy_device *phydev)
+ {
++	struct gpy_priv *priv = phydev->priv;
+ 	int ret;
+ 
+ 	/* Interface mode is fixed for USXGMII and integrated PHY */
+ 	if (phydev->interface == PHY_INTERFACE_MODE_USXGMII ||
+ 	    phydev->interface == PHY_INTERFACE_MODE_INTERNAL)
+ 		return 0;
++
++	/* Let phylink program the MAC for 2500/full and receive PAUSE
++	 * when the copper link runs below the host rate.
++	 */
++	if (priv->fixed_2500basex) {
++		phydev->rate_matching = phydev->speed == SPEED_2500 ?
++					RATE_MATCH_NONE : RATE_MATCH_PAUSE;
++		goto update_mdix;
++	}
+ 
+ 	/* Automatically switch SERDES interface between SGMII and 2500-BaseX
+ 	 * according to speed. Disable ANEG in 2500-BaseX mode.
+@@ -638,6 +689,7 @@
+ 		break;
+ 	}
+ 
++update_mdix:
+ 	if (phydev->speed == SPEED_2500 || phydev->speed == SPEED_1000) {
+ 		ret = genphy_read_master_slave(phydev);
+ 		if (ret < 0)
+@@ -1144,7 +1196,8 @@
+ 		.phy_id_mask	= PHY_ID_GPY21xB_MASK,
+ 		.name		= "Maxlinear Ethernet GPY211B",
+ 		.get_features	= genphy_c45_pma_read_abilities,
+-		.config_init	= gpy21x_config_init,
++		.config_init	= gpy211_config_init,
++		.get_rate_matching = gpy211_get_rate_matching,
+ 		.probe		= gpy_probe,
+ 		.suspend	= genphy_suspend,
+ 		.resume		= genphy_resume,
+@@ -1166,7 +1219,8 @@
+ 		PHY_ID_MATCH_MODEL(PHY_ID_GPY211C),
+ 		.name		= "Maxlinear Ethernet GPY211C",
+ 		.get_features	= genphy_c45_pma_read_abilities,
+-		.config_init	= gpy21x_config_init,
++		.config_init	= gpy211_config_init,
++		.get_rate_matching = gpy211_get_rate_matching,
+ 		.probe		= gpy_probe,
+ 		.suspend	= genphy_suspend,
+ 		.resume		= genphy_resume,

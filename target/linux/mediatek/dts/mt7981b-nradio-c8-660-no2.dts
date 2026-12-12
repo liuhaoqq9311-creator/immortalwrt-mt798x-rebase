@@ -3,6 +3,7 @@
 /dts-v1/;
 
 #include "mt7981b.dtsi"
+#include <dt-bindings/leds/common.h>
 
 / {
 	model = "Nradio-C8-660-No2";
@@ -122,12 +123,23 @@
 	/delete-node/ ethernet-phy@0;
 
 	phy5: ethernet-phy@5 {
-		compatible = "ethernet-phy-id67c9.de0a";
+		compatible = "ethernet-phy-id67c9.de10";
 		reg = <5>;
 		reset-gpios = <&pio 7 GPIO_ACTIVE_LOW>;
 		reset-assert-us = <600>;
 		reset-deassert-us = <20000>;
 		phy-mode = "2500base-x";
+		maxlinear,sgmii-fixed-2g5;
+
+		leds {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@0 {
+				reg = <0>;
+				function = LED_FUNCTION_WAN;
+			};
+		};
 	};
 
 	phy6: ethernet-phy@15 {

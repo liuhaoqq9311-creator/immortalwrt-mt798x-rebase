@@ -166,6 +166,7 @@ nradio,c8-660-no2|\
 nradio,wt9103)
 	ucidef_set_led_default "power" "POWER" "hc:blue:status" "1"
 	ucidef_set_led_netdev "wifi" "WIFI" "hc:blue:wifi" "rax0" "link"
+	ucidef_set_led_netdev "wan4" "WAN4" "mdio-bus:05::wan" "wan4" "link_10 link_100 link_1000 link_2500 tx rx"
 	;;
 keenetic,kn-1812|\
 netcraze,nc-1812)
