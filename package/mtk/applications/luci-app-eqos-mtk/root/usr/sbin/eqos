@@ -131,8 +131,7 @@ write_hnat() {
 		die "failed to write $HNAT_DIR/$node"
 }
 
-# Same write, but for teardown steps that must not abort the rest of the
-# cleanup: a node we cannot restore is worth a log line, not a failed stop.
+# Best-effort writes for teardown and refreshing cached flow bindings.
 try_write_hnat() {
 	local node="$1"
 	local value="$2"
@@ -734,7 +733,7 @@ normalize_leases() {
 	[ -r "$LEASE_FILE" ] || return 1
 	: > "$raw" || return 1
 
-	while read -r expiry mac ip rest; do
+	while read -r expiry mac ip rest || [ -n "$expiry" ]; do
 		[ -n "$expiry" ] && [ -n "$mac" ] && [ -n "$ip" ] || continue
 		normalized="$(printf '%s\n' "$mac" | tr 'A-F' 'a-f')"
 		if ! valid_mac "$normalized" || ! valid_ipv4_host "$ip"; then
@@ -795,60 +794,98 @@ validate_assignments() {
 	rm -f "$seen"
 }
 
-allocate_slot() {
-	local mac="$1"
-	local assignments="$2"
-	local hex base slot attempts=0
-
-	hex="$(printf '%s' "$mac" | tr -d ':')"
-	base=$((0x$hex % QUEUE_SLOTS + 1))
-	slot="$base"
-	while [ "$attempts" -lt "$QUEUE_SLOTS" ]; do
-		if ! grep -Eq "[[:space:]]${slot}$" "$assignments"; then
-			echo "$slot"
-			return 0
-		fi
-		slot=$((slot % QUEUE_SLOTS + 1))
-		attempts=$((attempts + 1))
-	done
-
-	# All dedicated slots are occupied. Preserve existing assignments and
-	# deterministically share this host's hash origin.
-	echo "$base"
-}
-
 reconcile_assignments() {
 	local leases="$1"
 	local output="$2"
 	local initial="$3"
-	local mac slot
-	local macs="$STATE_DIR/macs.$$"
-	local preserved="$STATE_DIR/preserved.$$"
-
-	cut -f1 "$leases" | sort -u > "$macs" || return 1
-	: > "$preserved" || return 1
+	local previous=/dev/null
 
 	if [ "$initial" -eq 0 ] && [ -e "$ASSIGNMENT_FILE" ]; then
-		if ! validate_assignments "$ASSIGNMENT_FILE"; then
-			rm -f "$macs" "$preserved"
-			return 2
-		fi
-		while IFS="	" read -r mac slot; do
-			grep -Fqx "$mac" "$macs" || continue
-			printf '%s\t%s\n' "$mac" "$slot" >> "$preserved" || return 1
-		done < "$ASSIGNMENT_FILE"
+		validate_assignments "$ASSIGNMENT_FILE" || return 2
+		previous="$ASSIGNMENT_FILE"
 	fi
 
-	sort -u "$preserved" > "$output" || return 1
-	while read -r mac; do
-		[ -n "$mac" ] || continue
-		grep -Eq "^${mac}[[:space:]]" "$output" && continue
-		slot="$(allocate_slot "$mac" "$output")" || return 1
-		printf '%s\t%s\n' "$mac" "$slot" >> "$output" || return 1
-	done < "$macs"
-	sort "$output" > "$preserved" || return 1
-	mv -f "$preserved" "$output" || return 1
-	rm -f "$macs" "$preserved"
+	# normalize_leases already sorted by MAC. Count each client just once.
+	awk -v slots="$QUEUE_SLOTS" '
+		# Search from MAC % slots, without relying on awk hex parsing.
+		function pick(mac,    i, digit, base, slot, best) {
+			gsub(/:/, "", mac)
+			for (i = 1; i <= length(mac); i++) {
+				digit = index("0123456789abcdef", substr(mac, i, 1)) - 1
+				base = (base * 16 + digit) % slots
+			}
+
+			best = base + 1
+			for (i = 1; i < slots && load[best]; i++) {
+				slot = (base + i) % slots + 1
+				if (load[slot] + 0 < load[best])
+					best = slot
+			}
+			return best
+		}
+
+		FILENAME == ARGV[1] { old[$1] = $2 + 0; next }
+		!seen[$1]++ { client[++count] = $1 }
+		END {
+			# Each slot can keep floor(count / slots) clients. Give
+			# the remainder to slots that can retain one more client
+			# before moving anyone or placing new clients.
+			limit = int(count / slots)
+			extra = count % slots
+			for (i = 1; i <= count; i++) {
+				slot = old[client[i]]
+				if (!slot)
+					continue
+				if (load[slot] == limit && extra > 0)
+					extra--
+				else if (load[slot] >= limit)
+					continue
+				assigned[i] = slot
+				load[slot]++
+			}
+
+			# Fill the least populated slots with new and displaced clients.
+			for (i = 1; i <= count; i++) {
+				slot = assigned[i]
+				if (!slot) {
+					slot = pick(client[i])
+					load[slot]++
+				}
+				print client[i] "\t" slot
+			}
+		}
+	' "$previous" "$leases" > "$output" || return 1
+}
+
+# Bound flows retain their QID until they are relearned. Invalidate moved
+# clients and reused IPv4 addresses only after the new rules are live.
+refresh_moved_flows() {
+	local leases="$1"
+	local assignments="$2"
+	local previous_leases="$3"
+	local request
+
+	[ -f "$ASSIGNMENT_FILE" ] || return 0
+	[ -f "$previous_leases" ] || previous_leases=/dev/null
+	awk '
+		FILENAME == ARGV[1] { old[$1] = $2; next }
+		FILENAME == ARGV[2] {
+			if ($1 in old && old[$1] != $2)
+				moved[$1] = 1
+			next
+		}
+		FILENAME == ARGV[3] { owner[$2] = $1; next }
+		{
+			# Routed uplinks may only carry the router MAC after NAT.
+			if ($1 in moved && !seen[$1]++)
+				print "8", $1
+			if ($1 in moved || ($2 in owner && owner[$2] != $1))
+				print "9", $2
+		}
+	' "$ASSIGNMENT_FILE" "$assignments" "$previous_leases" "$leases" |
+	while read -r request; do
+		try_write_hnat hnat_entry "$request"
+	done
 }
 
 worker() {
@@ -899,6 +936,7 @@ schedule() {
 smart_rebuild() {
 	local initial="${1:-0}"
 	local leases assignments ret
+	local snapshot="$STATE_DIR/leases"
 
 	if [ "$initial" -eq 1 ]; then
 		# The lifecycle lock is held by /etc/init.d/eqos around the whole
@@ -927,11 +965,17 @@ smart_rebuild() {
 		die "failed to reconcile runtime assignments"
 	fi
 
-	smart_apply_rules "$leases" "$assignments"
+	# Renewals can change the expiry time without changing classification.
+	# Always populate the freshly created nft chains during startup.
+	if [ "$initial" -eq 1 ] || ! cmp -s "$leases" "$snapshot" ||
+	   ! cmp -s "$assignments" "$ASSIGNMENT_FILE"; then
+		smart_apply_rules "$leases" "$assignments"
+		[ "$initial" -eq 1 ] || refresh_moved_flows "$leases" "$assignments" "$snapshot"
 
-	if ! mv -f "$assignments" "$ASSIGNMENT_FILE"; then
-		printf '%s\n' "assignment commit failed after nft commit" > "$DEGRADED_FILE"
-		die "failed to publish runtime assignments; reload EQoS to recover"
+		if ! mv -f "$assignments" "$ASSIGNMENT_FILE" || ! mv -f "$leases" "$snapshot"; then
+			printf '%s\n' "state commit failed after nft commit" > "$DEGRADED_FILE"
+			die "failed to publish runtime state; reload EQoS to recover"
+		fi
 	fi
 	rm -f "$DEGRADED_FILE"
 	trap - EXIT INT TERM
